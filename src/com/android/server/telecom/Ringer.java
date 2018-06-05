@@ -34,6 +34,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 // QTI_END: 2021-07-06: Telephony: IMS: Align CRS volume level to local ring volume level
+import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.media.AudioAttributes;
 // QTI_BEGIN: 2022-04-12: Telephony: IMS: Fix CRS volume issues
@@ -41,6 +42,7 @@ import android.media.AudioDeviceInfo;
 // QTI_END: 2022-04-12: Telephony: IMS: Fix CRS volume issues
 import android.content.res.Resources;
 import android.database.ContentObserver;
+import android.hardware.camera2.CameraManager;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.Ringtone;
@@ -49,6 +51,7 @@ import android.media.Utils;
 import android.media.VolumeShaper;
 import android.media.audio.Flags;
 import android.net.Uri;
+import android.os.AsyncTask;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -284,6 +287,8 @@ public class Ringer {
      */
     private CompletableFuture<Void> mBlockOnRingingFuture = null;
 
+    private TorchToggler torchToggler;
+
     private InCallTonePlayer mCallWaitingPlayer;
     private RingtoneFactory mRingtoneFactory;
     private AudioManager mAudioManager;
@@ -313,6 +318,7 @@ public class Ringer {
     private int mSavedSpeakerInCallVolume = -1;
     private CommunicationDeviceChangedListener mCommunicationDeviceChangedListener = null;
 // QTI_END: 2022-04-12: Telephony: IMS: Fix CRS volume issues
+    private int torchMode;
 
     /**
      * Use lock different from the Telecom sync because ringing process is asynchronous outside that
@@ -369,6 +375,7 @@ public class Ringer {
         mContext.getContentResolver().registerContentObserver(
             Settings.System.getUriFor(Settings.System.CUSTOM_RINGTONE_VIBRATION_PATTERN),
             true, mSettingObserver, UserHandle.USER_CURRENT);
+        torchToggler = new TorchToggler(context);
     }
 
     @VisibleForTesting
@@ -710,14 +717,6 @@ public class Ringer {
 // QTI_END: 2023-05-22: Telephony: IMS: Remove device to device patches for CRS
             stopCallWaiting();
 
-            final boolean shouldFlash = attributes.shouldRingForContact();
-            if (mAccessibilityManagerAdapter != null && shouldFlash) {
-                Log.addEvent(foregroundCall, LogUtils.Events.FLASH_NOTIFICATION_START);
-                getHandler().post(() ->
-                        mAccessibilityManagerAdapter.startFlashNotificationSequence(mContext,
-                                AccessibilityManager.FLASH_REASON_CALL));
-            }
-
             // Determine if the settings and DND mode indicate that the vibrator can be used right
             // now.
             final boolean isVibratorEnabled =
@@ -735,6 +734,17 @@ public class Ringer {
                     mVibrator.hasVibrator(),
                     mSystemSettingsUtil.isRingVibrationEnabled(mContext),
                     mAudioManager.getRingerMode(), isVibratorEnabled);
+
+            boolean dndMode = !isRingerAudible;
+            torchMode = Settings.System.getIntForUser(mContext.getContentResolver(),
+                Settings.System.FLASHLIGHT_ON_CALL, 0, UserHandle.USER_CURRENT);
+
+            boolean shouldFlash = (torchMode == 1 && !dndMode) ||
+                                (torchMode == 2 && dndMode)  ||
+                                torchMode == 3;
+            if (shouldFlash) {
+                blinkFlashlight();
+            }
 
             if (attributes.isRingerAudible()) {
                 mRingingCall = foregroundCall;
@@ -911,6 +921,11 @@ public class Ringer {
         }
         return Utils.hasVibration(RingtoneManager.getActualDefaultRingtoneUri(
                 mContext, RingtoneManager.TYPE_RINGTONE));
+    }
+
+    private void blinkFlashlight() {
+        torchToggler = new TorchToggler(mContext);
+        torchToggler.execute();
     }
 
     /**
@@ -1101,6 +1116,7 @@ public class Ringer {
 // QTI_BEGIN: 2023-04-03: Telephony: IMS: Support video CRS in RINGTONE
                 Log.i(this, "Stop local Ringing");
                 mRingtonePlayer.stop();
+                torchToggler.stop();
             }
 // QTI_END: 2023-04-03: Telephony: IMS: Support video CRS in RINGTONE
 
@@ -1476,6 +1492,48 @@ public class Ringer {
         @Override
         public void onChange(boolean SelfChange) {
             updateVibrationPattern();
+        }
+    }
+
+    private class TorchToggler extends AsyncTask {
+
+        private boolean shouldStop = false;
+        private CameraManager cameraManager;
+        private int duration = 500;
+        private boolean hasFlash = true;
+        private Context context;
+
+        public TorchToggler(Context ctx) {
+            this.context = ctx;
+            init();
+        }
+
+        private void init() {
+            cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+            hasFlash = context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH);
+        }
+
+        void stop() {
+            shouldStop = true;
+        }
+
+        @Override
+        protected Object doInBackground(Object[] objects) {
+            if (hasFlash) {
+                try {
+                    String cameraId = cameraManager.getCameraIdList()[0];
+                    while (!shouldStop) {
+                        cameraManager.setTorchMode(cameraId, true);
+                        Thread.sleep(duration);
+
+                        cameraManager.setTorchMode(cameraId, false);
+                        Thread.sleep(duration);
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            }
+            return null;
         }
     }
 
